@@ -68,16 +68,16 @@ async function processJob(job) {
   const dir = store.jobDir(msgId);
   fs.mkdirSync(dir, { recursive: true });
   const isWeb = source === 'web';
-  store.saveJob({ id: msgId, projectId, source, prompt, user, status: 'running', startedAt: new Date().toISOString() });
+  await store.saveJob({ id: msgId, projectId, source, prompt, user, status: 'running', startedAt: new Date().toISOString() });
 
   try {
     const input = job.data.localInput || (await wa.downloadMedia(mediaId, path.join(dir, 'input'))).path;
     thumb(input, path.join(dir, 'thumb-input.jpg'));
     viewCopy(input, path.join(dir, 'view-input.jpg'));
-    const project = store.getProject(projectId);
+    const project = await store.getProject(projectId);
     let request = prompt;
     if (project?.notes?.trim()) request += `\n\n## Project notes (apply when relevant)\n${project.notes.trim()}`;
-    const learned = store.prefsText(user);
+    const learned = await store.prefsText(user);
     if (learned) request += `\n\n## What this owner liked / disliked in past edits (learned from their ratings — respect it unless the request says otherwise)\n${learned}`;
 
     const g = await ensureGimp();
@@ -109,7 +109,7 @@ async function processJob(job) {
     }
     thumb(output, path.join(dir, 'thumb-output.jpg'));
     viewCopy(output, path.join(dir, 'view-output.jpg'));
-    store.saveJob({ id: msgId, status: 'done', finishedAt: new Date().toISOString(), summary, costUsd, tokenLabel, error: null });
+    await store.saveJob({ id: msgId, status: 'done', finishedAt: new Date().toISOString(), summary, costUsd, tokenLabel, error: null });
 
     if (job.data.dryRun || isWeb) {
       console.log(`[worker] ${isWeb ? 'web' : 'dry'} job ${job.id} done in ${Math.round((Date.now() - job.timestamp) / 1000)}s`);
@@ -127,7 +127,7 @@ async function processJob(job) {
     await redis().set(`editbot:lastjob:${from}`, dirName, 'EX', 7 * 86400);
     console.log(`[worker] job ${job.id} done in ${Math.round((Date.now() - job.timestamp) / 1000)}s${costUsd ? `, ~$${costUsd.toFixed(2)} equivalent` : ''}`);
   } catch (e) {
-    store.saveJob({ id: msgId, status: 'failed', finishedAt: new Date().toISOString(), error: String(e.message).slice(0, 500) });
+    await store.saveJob({ id: msgId, status: 'failed', finishedAt: new Date().toISOString(), error: String(e.message).slice(0, 500) });
     if (/no claude token|usage limit|5-hour limit|weekly limit/i.test(e.message)) notifyOwner(`An edit failed: ${String(e.message).slice(0, 200)}`).catch(() => {});
     if (!isWeb && !job.data.dryRun && from) await wa.sendText(from, `❌ Sorry, the edit failed: ${String(e.message).slice(0, 300)}`).catch(() => {});
     throw e;

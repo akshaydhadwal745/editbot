@@ -68,7 +68,7 @@ app.post('/webhook', async (req, res) => {
               await wa.sendText(from, '📷 Got the photo, but no instructions. Send it again with a caption describing the edit.');
               continue;
             }
-            store.saveJob({ id: msg.id, projectId: 'whatsapp', source: 'whatsapp', prompt, user, status: 'queued', createdAt: new Date().toISOString() });
+            await store.saveJob({ id: msg.id, projectId: 'whatsapp', source: 'whatsapp', prompt, user, status: 'queued', createdAt: new Date().toISOString() });
             const job = await queue.add('edit', { source: 'whatsapp', projectId: 'whatsapp', from, user, mediaId: msg.image.id, prompt, msgId: msg.id },
               { jobId: msg.id, removeOnComplete: 200, removeOnFail: 200, attempts: 1 });
             const waiting = await queue.getWaitingCount();
@@ -84,17 +84,17 @@ app.post('/webhook', async (req, res) => {
               const [a, w] = await Promise.all([queue.getActiveCount(), queue.getWaitingCount()]);
               await wa.sendText(from, `⚙️ Editing: ${a} · Waiting: ${w}`);
             } else if ((ctxDir || (rating && lastDir)) && rating) {
-              const dir = ctxDir || lastDir; const j = store.getJob(dir);
+              const dir = ctxDir || lastDir; const j = await store.getJob(dir);
               if (!j) { await wa.sendText(from, 'I could not find that edit any more.'); continue; }
               const value = /^(👍|good|nice|perfect)/i.test(body) ? 'up' : 'down';
               const reason = body.replace(/^(👍|👎|good|bad|nice|perfect|wrong)[\s:,.!-]*/i, '').trim();
-              store.saveJob({ id: j.id, rating: { value, reason, at: new Date().toISOString(), by: user } });
-              store.addPref(user, { rating: value, reason, prompt: j.prompt, jobId: j.dir });
+              await store.saveJob({ id: j.id, rating: { value, reason, at: new Date().toISOString(), by: user } });
+              await store.addPref(user, { rating: value, reason, prompt: j.prompt, jobId: j.dir });
               await wa.sendText(from, value === 'up'
                 ? `👍 Thanks — noted${reason ? ': I will keep doing that' : ''}.`
                 : `👎 Noted${reason ? ' — I will avoid that in future edits' : ''}. Reply to the photo with what to change if you want me to redo it.`);
             } else if (ctxDir || /^refine\b/i.test(body)) {
-              const dir = ctxDir || lastDir; const parent = dir && store.getJob(dir);
+              const dir = ctxDir || lastDir; const parent = dir && await store.getJob(dir);
               const instr = ctxDir ? body : body.replace(/^refine[\s:,-]*/i, '');
               if (!parent || !fs.existsSync(path.join(store.jobDir(parent.dir), 'output.jpg'))) { await wa.sendText(from, 'I could not find a finished edit to refine. Reply directly to an edited photo.'); continue; }
               if (!instr.trim()) { await wa.sendText(from, 'Tell me what to change, e.g. "move the text higher".'); continue; }
@@ -102,7 +102,7 @@ app.post('/webhook', async (req, res) => {
               const ndir = store.jobDir(id); fs.mkdirSync(ndir, { recursive: true });
               const localInput = path.join(ndir, 'input.jpg');
               fs.copyFileSync(path.join(store.jobDir(parent.dir), 'output.jpg'), localInput);
-              store.saveJob({ id, projectId: parent.projectId || 'whatsapp', source: 'whatsapp', prompt: instr.trim(), user, status: 'queued', createdAt: new Date().toISOString(), parentJobId: parent.dir });
+              await store.saveJob({ id, projectId: parent.projectId || 'whatsapp', source: 'whatsapp', prompt: instr.trim(), user, status: 'queued', createdAt: new Date().toISOString(), parentJobId: parent.dir });
               await queue.add('edit', { source: 'whatsapp', projectId: parent.projectId || 'whatsapp', from, user, msgId: id, prompt: instr.trim(), localInput },
                 { jobId: id, removeOnComplete: 200, removeOnFail: 200, attempts: 1 });
               await wa.sendText(from, '🔁 Refining that edit now. Usually 2–8 min.');

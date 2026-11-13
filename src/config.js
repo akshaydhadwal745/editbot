@@ -16,6 +16,7 @@ const cfg = {
     consoleUsers: env('SSM_CONSOLE_USERS', '/lens/editbot/console-users'),
     sessionSecret: env('SSM_SESSION_SECRET', '/lens/editbot/session-secret'),
     claudeTokens: env('SSM_CLAUDE_TOKENS', '/lens/editbot/claude-tokens'),
+    mysqlPassword: env('SSM_MYSQL_PASSWORD', '/lens/editbot/mysql-password'),
   },
   // Claude token versions to try in order (owner: v1 only for now).
   claudeTokenVersions: env('CLAUDE_TOKEN_VERSIONS', '1').split(',').map(s => s.trim()).filter(Boolean),
