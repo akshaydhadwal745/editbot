@@ -211,5 +211,6 @@ if __name__ == '__main__':
     kw = dict(quality=a.quality, subsampling=0)
     if icc: kw['icc_profile'] = icc
     if exif: kw['exif'] = exif
+    if a.dst.lower().endswith('.png'): kw = {k: v for k, v in kw.items() if k == 'icc_profile'}; kw['compress_level'] = 3     # lossless intermediates
     Image.fromarray((np.clip(out + dither, 0, 1) * 255 + 0.5).astype(np.uint8)).save(a.dst, **kw)
     print(json.dumps({'look': a.look, 'strength': a.strength, 'params': {k: v for k, v in p.items() if v not in (0, [], (1, 1, 1), (0, 0, 0))}}, default=str))

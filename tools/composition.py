@@ -14,6 +14,7 @@ from grade import luma
 def _open(p):
     im = Image.open(p); icc = im.info.get('icc_profile'); return ImageOps.exif_transpose(im).convert('RGB'), icc
 def _save(im, p, icc):
+    if p.lower().endswith('.png'): im.save(p, compress_level=3, **({'icc_profile': icc} if icc else {})); return
     kw = dict(quality=96, subsampling=0)
     if icc: kw['icc_profile'] = icc
     im.save(p, **kw)
