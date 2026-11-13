@@ -9,7 +9,7 @@
     "worker": "node src/worker.js"
   },
   "dependencies": {
-    "axios": "1.13.2",
+    "axios": "1.20.0",
     "bullmq": "5.67.2",
     "busboy": "1.6.0",
     "express": "5.2.1",
