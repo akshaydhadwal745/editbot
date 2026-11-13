@@ -4,7 +4,9 @@ const crypto = require('crypto');
 const path = require('path');
 const express = require('express');
 const { Queue } = require('bullmq');
-const { cfg, ssmGet } = require('./config');
+const fs = require('fs');
+const { cfg, ssmGet, redis } = require('./config');
+const { onOwnerMessage } = require('./alerts');
 const wa = require('./whatsapp');
 const store = require('./store');
 const { mountAuthRoutes } = require('./auth');
@@ -58,24 +60,54 @@ app.post('/webhook', async (req, res) => {
         seen.add(msg.id); if (seen.size > 5000) seen.clear();
         wa.markRead(msg.id);
         try {
+          await onOwnerMessage(from); // opens the 24 h window + delivers queued alerts
+          const user = cfg.whatsappUser;
           if (msg.type === 'image') {
             const prompt = (msg.image?.caption || '').trim();
             if (!prompt) {
               await wa.sendText(from, '📷 Got the photo, but no instructions. Send it again with a caption describing the edit.');
               continue;
             }
-            store.saveJob({ id: msg.id, projectId: 'whatsapp', source: 'whatsapp', prompt, status: 'queued', createdAt: new Date().toISOString() });
-            const job = await queue.add('edit', { source: 'whatsapp', projectId: 'whatsapp', from, mediaId: msg.image.id, prompt, msgId: msg.id },
+            store.saveJob({ id: msg.id, projectId: 'whatsapp', source: 'whatsapp', prompt, user, status: 'queued', createdAt: new Date().toISOString() });
+            const job = await queue.add('edit', { source: 'whatsapp', projectId: 'whatsapp', from, user, mediaId: msg.image.id, prompt, msgId: msg.id },
               { jobId: msg.id, removeOnComplete: 200, removeOnFail: 200, attempts: 1 });
             const waiting = await queue.getWaitingCount();
             await wa.sendText(from, `🎨 Got it, editing now${waiting > 1 ? ` (${waiting - 1} ahead of you)` : ''}. Usually 2–10 min.\nJob ${String(job.id).slice(-6)}`);
           } else if (msg.type === 'text') {
-            const t = (msg.text?.body || '').trim().toLowerCase();
+            const body = (msg.text?.body || '').trim();
+            const t = body.toLowerCase();
+            // Which edit is this about? A reply to one of our result messages, or "refine …" = last edit.
+            const ctxDir = msg.context?.id ? await redis().get(`editbot:wamsg:${msg.context.id}`) : null;
+            const lastDir = await redis().get(`editbot:lastjob:${from}`);
+            const rating = /^(👍|👎|good\b|bad\b|nice\b|perfect\b|wrong\b)/i.exec(body);
             if (t === 'status') {
               const [a, w] = await Promise.all([queue.getActiveCount(), queue.getWaitingCount()]);
               await wa.sendText(from, `⚙️ Editing: ${a} · Waiting: ${w}`);
+            } else if ((ctxDir || (rating && lastDir)) && rating) {
+              const dir = ctxDir || lastDir; const j = store.getJob(dir);
+              if (!j) { await wa.sendText(from, 'I could not find that edit any more.'); continue; }
+              const value = /^(👍|good|nice|perfect)/i.test(body) ? 'up' : 'down';
+              const reason = body.replace(/^(👍|👎|good|bad|nice|perfect|wrong)[\s:,.!-]*/i, '').trim();
+              store.saveJob({ id: j.id, rating: { value, reason, at: new Date().toISOString(), by: user } });
+              store.addPref(user, { rating: value, reason, prompt: j.prompt, jobId: j.dir });
+              await wa.sendText(from, value === 'up'
+                ? `👍 Thanks — noted${reason ? ': I will keep doing that' : ''}.`
+                : `👎 Noted${reason ? ' — I will avoid that in future edits' : ''}. Reply to the photo with what to change if you want me to redo it.`);
+            } else if (ctxDir || /^refine\b/i.test(body)) {
+              const dir = ctxDir || lastDir; const parent = dir && store.getJob(dir);
+              const instr = ctxDir ? body : body.replace(/^refine[\s:,-]*/i, '');
+              if (!parent || !fs.existsSync(path.join(store.jobDir(parent.dir), 'output.jpg'))) { await wa.sendText(from, 'I could not find a finished edit to refine. Reply directly to an edited photo.'); continue; }
+              if (!instr.trim()) { await wa.sendText(from, 'Tell me what to change, e.g. "move the text higher".'); continue; }
+              const id = store.newId('wa');
+              const ndir = store.jobDir(id); fs.mkdirSync(ndir, { recursive: true });
+              const localInput = path.join(ndir, 'input.jpg');
+              fs.copyFileSync(path.join(store.jobDir(parent.dir), 'output.jpg'), localInput);
+              store.saveJob({ id, projectId: parent.projectId || 'whatsapp', source: 'whatsapp', prompt: instr.trim(), user, status: 'queued', createdAt: new Date().toISOString(), parentJobId: parent.dir });
+              await queue.add('edit', { source: 'whatsapp', projectId: parent.projectId || 'whatsapp', from, user, msgId: id, prompt: instr.trim(), localInput },
+                { jobId: id, removeOnComplete: 200, removeOnFail: 200, attempts: 1 });
+              await wa.sendText(from, '🔁 Refining that edit now. Usually 2–8 min.');
             } else {
-              await wa.sendText(from, '👋 Send a photo with a caption describing the edit (e.g. "make it cinematic, golden hour"). Text "status" to see the queue.');
+              await wa.sendText(from, '👋 Send a photo with a caption describing the edit.\n↩️ Reply to an edited photo to refine it (or start a message with "refine …" for your last edit).\n👍 / 👎 + why — rate an edit so I learn your taste.\n"status" — see the queue.');
             }
           }
         } catch (e) { console.error('[webhook] handling failed:', e.message); }

@@ -57,6 +57,11 @@ label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
 .links{display:flex;gap:8px;flex-wrap:wrap}
 .spinner{width:28px;height:28px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 10px}@keyframes spin{to{transform:rotate(360deg)}}
 .empty{color:var(--muted);text-align:center;padding:50px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
+.bar{height:8px;border-radius:4px;background:var(--accent);min-width:2px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}.stat b{display:block;font-size:24px}
+.rate{display:flex;gap:8px;align-items:center}.rate .btn.on{outline:2px solid var(--accent)}
+code{font-size:13px}
 </style>
 </head>
 <body>
@@ -77,6 +82,7 @@ label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
     <div class="crumb" id="crumb"></div>
     <div class="sp"></div>
     <span class="pill" id="queue">Queue —</span>
+    <button class="btn ghost small" id="usageBtn">Usage</button>
     <button class="btn ghost small" id="settingsBtn">Settings</button>
     <button class="btn ghost small" id="logout">Sign out</button>
   </header>

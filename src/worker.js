@@ -4,7 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { Worker } = require('bullmq');
-const { cfg, ssmGet } = require('./config');
+const { cfg, ssmGet, redis } = require('./config');
+const { ensureGimp } = require('./gimp');
+const { notifyOwner } = require('./alerts');
 const wa = require('./whatsapp');
 const store = require('./store');
 const { loadTokens } = require('./settings');
@@ -62,28 +64,35 @@ const viewCopy = (src, dst) => thumb(src, dst, 1800, 86);
 
 async function processJob(job) {
   const { from, mediaId, prompt, msgId, source = 'whatsapp', projectId = 'whatsapp' } = job.data;
+  const user = job.data.user || cfg.whatsappUser;
   const dir = store.jobDir(msgId);
   fs.mkdirSync(dir, { recursive: true });
   const isWeb = source === 'web';
-  store.saveJob({ id: msgId, projectId, source, prompt, status: 'running', startedAt: new Date().toISOString() });
+  store.saveJob({ id: msgId, projectId, source, prompt, user, status: 'running', startedAt: new Date().toISOString() });
 
   try {
     const input = job.data.localInput || (await wa.downloadMedia(mediaId, path.join(dir, 'input'))).path;
     thumb(input, path.join(dir, 'thumb-input.jpg'));
     viewCopy(input, path.join(dir, 'view-input.jpg'));
     const project = store.getProject(projectId);
-    const request = project?.notes?.trim()
-      ? `${prompt}\n\n## Project notes (apply when relevant)\n${project.notes.trim()}` : prompt;
+    let request = prompt;
+    if (project?.notes?.trim()) request += `\n\n## Project notes (apply when relevant)\n${project.notes.trim()}`;
+    const learned = store.prefsText(user);
+    if (learned) request += `\n\n## What this owner liked / disliked in past edits (learned from their ratings — respect it unless the request says otherwise)\n${learned}`;
+
+    const g = await ensureGimp();
+    if (g.restarted && g.ok) notifyOwner('GIMP was stuck before an edit and has been restarted automatically ✅').catch(() => {});
+    if (!g.ok) { notifyOwner(`🔴 GIMP is down, an edit could not start (${g.why})`).catch(() => {}); throw new Error('The editing engine (GIMP) is not responding right now. It has been restarted; please try again in a few minutes.'); }
     const task = INSTRUCTIONS.replace('INPUT_PATH', input).replace('REQUEST_TEXT', request);
 
-    // Tokens managed in the console (Settings) win; fall back to the legacy SSM versions.
-    const managed = loadTokens();
-    const tokens = managed.length ? managed.map(t => ({ label: t.label, token: t.token }))
-      : cfg.claudeTokenVersions.map(v => ({ label: `legacy v${v}`, token: ssmGet(`${cfg.ssm.claudeToken}:${v}`) }));
-    let result = null;
+    // The job owner's Claude tokens (Settings), tried in order.
+    const tokens = loadTokens(user).map(t => ({ label: t.label, token: t.token }));
+    if (!tokens.length) throw new Error(`No Claude token saved for user "${user}". Add one in Settings.`);
+    let result = null; let tokenLabel = null;
     for (const t of tokens) {
       result = await runClaude(task, dir, t.token);
       const text = `${result.err}\n${result.parsed?.result || ''}`;
+      tokenLabel = t.label;
       if (result.code === 0 && !result.parsed?.is_error) { console.log(`[worker] used token "${t.label}"`); break; }
       console.warn(`[worker] token "${t.label}" failed (code ${result.code}): ${text.slice(0, 200)}`);
       if (!TOKEN_ERRORS.test(text)) break; // real failure, not a token problem
@@ -100,7 +109,7 @@ async function processJob(job) {
     }
     thumb(output, path.join(dir, 'thumb-output.jpg'));
     viewCopy(output, path.join(dir, 'view-output.jpg'));
-    store.saveJob({ id: msgId, status: 'done', finishedAt: new Date().toISOString(), summary, costUsd, error: null });
+    store.saveJob({ id: msgId, status: 'done', finishedAt: new Date().toISOString(), summary, costUsd, tokenLabel, error: null });
 
     if (job.data.dryRun || isWeb) {
       console.log(`[worker] ${isWeb ? 'web' : 'dry'} job ${job.id} done in ${Math.round((Date.now() - job.timestamp) / 1000)}s`);
@@ -108,11 +117,18 @@ async function processJob(job) {
     }
     const preview = path.join(dir, 'output-whatsapp.jpg');
     waVersion(output, preview);
-    await wa.sendImage(from, preview, `✅ ${summary}`);
-    await wa.sendDocument(from, output, 'edited-full-resolution.jpg', 'Full resolution (no WhatsApp compression)');
+    const sentImg = await wa.sendImage(from, preview, `✅ ${summary}\n\n↩️ Reply to this photo to refine it, or reply 👍 / 👎 + why to rate it.`);
+    const sentDoc = await wa.sendDocument(from, output, 'edited-full-resolution.jpg', 'Full resolution (no WhatsApp compression)');
+    // Remember which WhatsApp messages belong to this edit (for reply-to-refine / ratings).
+    const dirName = store.jobDirName(msgId);
+    for (const m of [sentImg, sentDoc]) {
+      const mid = m?.messages?.[0]?.id; if (mid) await redis().set(`editbot:wamsg:${mid}`, dirName, 'EX', 30 * 86400);
+    }
+    await redis().set(`editbot:lastjob:${from}`, dirName, 'EX', 7 * 86400);
     console.log(`[worker] job ${job.id} done in ${Math.round((Date.now() - job.timestamp) / 1000)}s${costUsd ? `, ~$${costUsd.toFixed(2)} equivalent` : ''}`);
   } catch (e) {
     store.saveJob({ id: msgId, status: 'failed', finishedAt: new Date().toISOString(), error: String(e.message).slice(0, 500) });
+    if (/no claude token|usage limit|5-hour limit|weekly limit/i.test(e.message)) notifyOwner(`An edit failed: ${String(e.message).slice(0, 200)}`).catch(() => {});
     if (!isWeb && !job.data.dryRun && from) await wa.sendText(from, `❌ Sorry, the edit failed: ${String(e.message).slice(0, 300)}`).catch(() => {});
     throw e;
   }
@@ -120,4 +136,7 @@ async function processJob(job) {
 
 const worker = new Worker('editbot', processJob, { connection: cfg.redis, concurrency: 1, lockDuration: cfg.jobTimeoutMs + 120000 });
 worker.on('failed', (job, err) => console.error(`[worker] job ${job?.id} failed: ${err.message}`));
+// Heartbeat for the health check.
+const beat = () => redis().set('editbot:worker:heartbeat', String(Date.now())).catch(() => {});
+beat(); setInterval(beat, 20000);
 console.log('[worker] ready');

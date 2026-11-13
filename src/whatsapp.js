@@ -58,4 +58,8 @@ async function sendDocument(to, path, filename, caption, mime = 'image/jpeg') {
   return send(to, { type: 'document', document: { id, filename, caption: (caption || '').slice(0, 1000) } });
 }
 
-module.exports = { sendText, sendImage, sendDocument, downloadMedia, markRead };
+// Approved template (works outside the 24-hour customer-service window).
+const sendTemplate = (to, name = 'hello_world', lang = 'en_US') =>
+  send(to, { type: 'template', template: { name, language: { code: lang } } });
+
+module.exports = { sendText, sendImage, sendDocument, sendTemplate, downloadMedia, markRead };

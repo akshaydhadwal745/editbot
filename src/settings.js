@@ -1,26 +1,28 @@
-// Settings API: manage the Claude Code tokens the editor uses.
-// Stored in SSM /lens/editbot/claude-tokens as JSON:
+// Settings API: manage the Claude Code tokens the editor uses. Tokens belong to a console user:
+// each user's edits run on that user's own Claude accounts.
+// Stored per user in SSM /lens/editbot/claude-tokens-<user> as JSON:
 //   [{ "label": "servertechpro@gmail.com", "token": "sk-ant-oat...", "addedAt": "ISO", "lastTest": { "at": "ISO", "status": "ok|limited|invalid|error", "detail": "..." } }]
 // Order = priority (first is primary). Tokens are never returned to the browser.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
-const { cfg, ssmGet } = require('./config');
+const { spawn } = require('child_process');
+const { cfg, ssmGet, ssmPut } = require('./config');
 const { requireAuth } = require('./auth');
 
-function loadTokens() {
-  try { const v = JSON.parse(ssmGet(cfg.ssm.claudeTokens, { fresh: true })); return Array.isArray(v) ? v : []; }
-  catch { return []; }
+const paramFor = (user) => `${cfg.ssm.claudeTokens}-${String(user).replace(/[^a-z0-9._-]/g, '')}`;
+function parse(name) {
+  try { const v = JSON.parse(ssmGet(name, { fresh: true })); return Array.isArray(v) ? v : null; } catch { return null; }
 }
-function saveTokens(list) {
-  const tmp = path.join(os.tmpdir(), `editbot-tokens-${process.pid}-${Date.now()}.json`);
-  fs.writeFileSync(tmp, JSON.stringify(list), { mode: 0o600 });
-  try {
-    execFileSync('aws', ['--profile', cfg.awsProfile, 'ssm', 'put-parameter', '--region', cfg.awsRegion, '--name', cfg.ssm.claudeTokens,
-      '--type', 'SecureString', '--overwrite', '--description', 'Edit Studio Claude Code tokens (ordered, primary first)',
-      '--value', `file://${tmp}`], { timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
-  } finally { fs.rmSync(tmp, { force: true }); }
+function loadTokens(user) {
+  const own = parse(paramFor(user));
+  if (own) return own;
+  // one-time migration: the original shared list belongs to the WhatsApp/admin user
+  if (user === cfg.whatsappUser) return parse(cfg.ssm.claudeTokens) || [];
+  return [];
+}
+function saveTokens(user, list) {
+  ssmPut(paramFor(user), JSON.stringify(list), `Edit Studio Claude Code tokens for ${user} (ordered, tried first to last)`);
 }
 const mask = (t) => (t ? `${t.slice(0, 10)}…${t.slice(-4)}` : '');
 const publicList = (list) => list.map((t, i) => ({ index: i, label: t.label, masked: mask(t.token), addedAt: t.addedAt, lastTest: t.lastTest || null, primary: i === 0 }));
@@ -54,7 +56,7 @@ function mountSettings(app) {
   const api = (method, route, fn) => app[method](route, requireAuth, (req, res) =>
     Promise.resolve(fn(req, res)).catch(e => { console.error(`[settings] ${route}:`, e.message); res.status(500).json({ error: 'server error' }); }));
 
-  api('get', '/api/settings/claude', (_req, res) => res.json(publicList(loadTokens())));
+  api('get', '/api/settings/claude', (req, res) => res.json(publicList(loadTokens(req.user))));
 
   api('post', '/api/settings/claude', async (req, res) => {
     const label = String(req.body?.label || '').trim().slice(0, 120);
@@ -63,35 +65,35 @@ function mountSettings(app) {
     if (!/^sk-ant-oat[0-9A-Za-z_-]{20,}$/.test(token)) return res.status(400).json({ error: 'That does not look like a Claude Code token (from `claude setup-token`, starts with sk-ant-oat)' });
     const test = await testToken(token);
     if (test.status === 'invalid' || test.status === 'error') return res.status(400).json({ error: `Token test failed: ${test.detail || test.status}` });
-    const list = loadTokens().filter(t => t.label !== label && t.token !== token);
+    const list = loadTokens(req.user).filter(t => t.label !== label && t.token !== token);
     list.push({ label, token, addedAt: new Date().toISOString(), lastTest: test });
-    saveTokens(list);
+    saveTokens(req.user, list);
     console.log(`[settings] token saved for "${label}" (${test.status}) by ${req.user}`);
     res.json({ ok: true, test, tokens: publicList(list) });
   });
 
   api('post', '/api/settings/claude/:index/test', async (req, res) => {
-    const list = loadTokens(); const t = list[Number(req.params.index)];
+    const list = loadTokens(req.user); const t = list[Number(req.params.index)];
     if (!t) return res.status(404).json({ error: 'not found' });
     t.lastTest = await testToken(t.token);
-    saveTokens(list);
+    saveTokens(req.user, list);
     res.json({ ok: true, test: t.lastTest, tokens: publicList(list) });
   });
 
   api('post', '/api/settings/claude/:index/primary', (req, res) => {
-    const list = loadTokens(); const i = Number(req.params.index);
+    const list = loadTokens(req.user); const i = Number(req.params.index);
     if (!list[i]) return res.status(404).json({ error: 'not found' });
     list.unshift(list.splice(i, 1)[0]);
-    saveTokens(list);
+    saveTokens(req.user, list);
     res.json({ ok: true, tokens: publicList(list) });
   });
 
   api('delete', '/api/settings/claude/:index', (req, res) => {
-    const list = loadTokens(); const i = Number(req.params.index);
+    const list = loadTokens(req.user); const i = Number(req.params.index);
     if (!list[i]) return res.status(404).json({ error: 'not found' });
     if (list.length === 1) return res.status(400).json({ error: 'Add another token before removing the last one' });
     const [removed] = list.splice(i, 1);
-    saveTokens(list);
+    saveTokens(req.user, list);
     console.log(`[settings] token removed "${removed.label}" by ${req.user}`);
     res.json({ ok: true, tokens: publicList(list) });
   });

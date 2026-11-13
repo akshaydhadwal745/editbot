@@ -3,6 +3,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const STATUS = { queued: 'Queued', running: 'Editing…', done: 'Done', failed: 'Failed' };
 let pollTimer = null;
+let ME = { user: null, role: 'user' };
 
 async function api(path, opts = {}) {
   const isForm = opts.body instanceof FormData;
@@ -31,13 +32,14 @@ function showLogin() {
 $('#loginForm').addEventListener('submit', async (e) => {
   e.preventDefault(); $('#loginErr').textContent = '';
   try {
-    await api('/api/login', { method: 'POST', body: { username: $('#u').value.trim(), password: $('#p').value } });
-    $('#p').value = ''; $('#login').classList.add('hidden'); start();
+    const r = await api('/api/login', { method: 'POST', body: { username: $('#u').value.trim(), password: $('#p').value } });
+    ME = { user: r.user, role: r.role }; $('#p').value = ''; $('#login').classList.add('hidden'); start();
   } catch (err) { $('#loginErr').textContent = err.message; }
 });
 $('#logout').addEventListener('click', async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); showLogin(); });
 $('#home').addEventListener('click', () => { location.hash = '#/'; });
 $('#settingsBtn').addEventListener('click', () => { location.hash = '#/settings'; });
+$('#usageBtn').addEventListener('click', () => { location.hash = '#/usage'; });
 
 // ---------- router
 function start() {
@@ -56,6 +58,7 @@ function route() {
   window.__refresh = null;
   if (typeof closeModal === 'function') closeModal();
   if (location.hash === '#/settings') return settingsView();
+  if (location.hash === '#/usage') return usageView();
   const m = location.hash.match(/^#\/p\/([A-Za-z0-9_-]+)/);
   if (m) return projectView(m[1]);
   return projectsView();
@@ -83,7 +86,7 @@ async function projectsView() {
     const sig = JSON.stringify(ps); if (sig === lastSig) return; lastSig = sig;
     $('#plist').innerHTML = ps.map(p => `<div class="card" data-id="${esc(p.id)}">
       <div class="img" style="${p.coverJobId ? `background-image:url('${fileUrl(p.coverJobId, 'thumb-output')}')` : ''}">${p.coverJobId ? '' : (p.jobCount ? 'No finished edits yet' : 'No edits yet')}</div>
-      <div class="body"><div class="title">${esc(p.name)}</div>
+      <div class="body"><div class="title">${esc(p.name)}${ME.role === 'admin' && p.owner && p.owner !== ME.user ? ` <span class="pill">${esc(p.owner)}</span>` : ''}</div>
       <div class="meta"><span>${p.jobCount} edit${p.jobCount === 1 ? '' : 's'}</span>${p.active ? `<span class="pill running">${p.active} in progress</span>` : `<span>${ago(p.createdAt)}</span>`}</div></div></div>`).join('')
       || '<div class="empty">No projects yet.</div>';
     document.querySelectorAll('#plist .card').forEach(c => { c.onclick = () => { location.hash = `#/p/${c.dataset.id}`; }; });
@@ -197,7 +200,10 @@ async function openJob(id) {
         <div class="side"><div><div class="kv">Request</div><div style="white-space:pre-wrap">${esc(j.prompt)}</div></div>
           ${j.summary ? `<div><div class="kv">What the editor did</div><div style="white-space:pre-wrap">${esc(j.summary)}</div></div>` : ''}
           ${j.error ? `<div><div class="kv">Error</div><div style="color:var(--bad);white-space:pre-wrap">${esc(j.error)}</div></div>` : ''}
-          <div class="kv">${j.startedAt && j.finishedAt ? `Took <b>${dur(j.startedAt, j.finishedAt)}</b>` : ''}${j.costUsd ? ` · plan usage ≈ <b>$${Number(j.costUsd).toFixed(2)}</b>` : ''}</div>
+          <div class="kv">${j.startedAt && j.finishedAt ? `Took <b>${dur(j.startedAt, j.finishedAt)}</b>` : ''}${j.costUsd ? ` · plan usage ≈ <b>$${Number(j.costUsd).toFixed(2)}</b>` : ''}${j.tokenLabel ? ` · account <b>${esc(j.tokenLabel)}</b>` : ''}</div>
+          ${j.status === 'done' ? `<div><div class="kv">Rate this edit (teaches the editor your taste)</div>
+            <div class="rate" style="margin-top:6px"><button class="btn ghost small ${j.rating?.value === 'up' ? 'on' : ''}" data-rate="up">👍</button><button class="btn ghost small ${j.rating?.value === 'down' ? 'on' : ''}" data-rate="down">👎</button><span class="muted" id="rateMsg">${j.rating ? 'Rated' : ''}</span></div>
+            <input type="text" id="rateReason" style="margin-top:8px" maxlength="500" placeholder="Why? e.g. text too small / love the colour match" value="${esc(j.rating?.reason || '')}"></div>` : ''}
           ${j.files.output ? `<div class="links"><a class="btn small" href="${fileUrl(id, 'output', 1)}">Download JPEG</a>${j.files.xcf ? `<a class="btn ghost small" href="${fileUrl(id, 'xcf', 1)}">GIMP file (.xcf)</a>` : ''}<a class="btn ghost small" href="${fileUrl(id, 'input', 1)}">Original</a></div>
           <div><label style="margin-top:6px">Refine this result</label><textarea id="refine" rows="3" placeholder="e.g. Move the text a bit higher"></textarea>
           <button class="btn small" id="refineBtn" style="margin-top:8px">Refine</button><div class="err" id="refineErr"></div></div>` : ''}
@@ -208,6 +214,15 @@ async function openJob(id) {
       const set = () => { const v = slider.value; $('#after').style.clipPath = `inset(0 0 0 ${v}%)`; $('#handle').style.left = `${v}%`; };
       slider.oninput = set; set();
     }
+    sheet.querySelectorAll('[data-rate]').forEach(b => {
+      b.onclick = async () => {
+        try {
+          const r = await api(`/api/jobs/${id}/rating`, { method: 'POST', body: { value: b.dataset.rate, reason: $('#rateReason').value } });
+          sheet.querySelectorAll('[data-rate]').forEach(x => x.classList.toggle('on', x.dataset.rate === r.rating.value));
+          $('#rateMsg').textContent = r.rating.reason ? 'Saved — the editor will remember this' : 'Saved (add a reason so it can learn from it)';
+        } catch (e) { $('#rateMsg').textContent = e.message; }
+      };
+    });
     if ($('#refineBtn')) $('#refineBtn').onclick = async () => {
       const prompt = $('#refine').value.trim(); if (!prompt) return;
       $('#refineBtn').disabled = true;
@@ -231,7 +246,20 @@ async function settingsView() {
       <div class="two" style="margin-top:6px"><div><label>Label (account email)</label><input type="text" id="tLabel" maxlength="120" placeholder="name@example.com"></div>
       <div><label>Token</label><input type="password" id="tToken" autocomplete="off" placeholder="sk-ant-oat…"></div></div>
       <div style="margin-top:12px;display:flex;gap:10px;align-items:center"><button class="btn" id="tSave">Test &amp; save</button><span class="muted" id="tMsg"></span></div>
-      <div class="err" id="tErr"></div></div>`;
+      <div class="err" id="tErr"></div></div>
+    <div class="panel"><h2>Learned preferences</h2><div class="muted" style="margin-top:6px">From your 👍/👎 ratings (console or WhatsApp). The newest 25 with a reason are given to the editor on every one of your edits. Remove anything that is wrong, or add your own rule.</div>
+      <div id="prefList" style="margin-top:10px"></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><input type="text" id="prefNew" maxlength="500" placeholder="e.g. Never change the colours unless I ask"><button class="btn small" id="prefAdd">Add</button></div></div>
+    <div class="panel"><h2>Your account</h2><div class="muted" style="margin-top:6px">Signed in as <b>${esc(ME.user)}</b> (${esc(ME.role)}).</div>
+      <div class="two" style="margin-top:6px"><div><label>Current password</label><input type="password" id="pwCur" autocomplete="current-password"></div>
+      <div><label>New password (min 10 characters)</label><input type="password" id="pwNew" autocomplete="new-password"></div></div>
+      <div style="margin-top:12px;display:flex;gap:10px;align-items:center"><button class="btn small" id="pwSave">Change password</button><span class="muted" id="pwMsg"></span></div></div>
+    ${ME.role === 'admin' ? `<div class="panel"><h2>Users</h2><div class="muted" style="margin-top:6px">Each user has their own projects and their own Claude tokens. Admins see every project.</div>
+      <div id="userList" style="margin-top:10px"></div>
+      <div class="two" style="margin-top:10px"><div><label>New username</label><input type="text" id="nuName" maxlength="32" placeholder="e.g. riya"></div>
+      <div><label>Password (min 10 characters)</label><input type="password" id="nuPw" autocomplete="new-password"></div></div>
+      <div style="margin-top:10px;display:flex;gap:10px;align-items:center"><label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--text)"><input type="checkbox" id="nuAdmin"> Admin</label><button class="btn small" id="nuAdd">Add user</button><span class="muted" id="nuMsg"></span></div></div>` : ''}`;
+  settingsExtras();
   const draw = (list) => {
     $('#tokCount').textContent = list.length ? `· ${list.length} saved · tried in this order` : '';
     $('#tokList').innerHTML = list.length ? list.map(t => {
@@ -270,5 +298,73 @@ async function settingsView() {
   };
 }
 
+async function settingsExtras() {
+  const drawPrefs = async () => {
+    const list = await api('/api/prefs');
+    $('#prefList').innerHTML = list.length ? list.slice().reverse().map(p => `<div style="display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)">
+      <span>${p.rating === 'up' ? '👍' : p.rating === 'down' ? '👎' : '📝'}</span><div style="flex:1">${p.reason ? esc(p.reason) : '<span class="muted">(no reason given — not used by the editor)</span>'}<div class="kv">${ago(p.at)}${p.prompt ? ` · on “${esc(p.prompt.slice(0, 80))}”` : ''}</div></div>
+      <button class="btn ghost small" data-pdel="${p.index}">Remove</button></div>`).join('') : '<div class="muted">Nothing learned yet. Rate edits with 👍/👎 and say why.</div>';
+    document.querySelectorAll('[data-pdel]').forEach(b => { b.onclick = async () => { await api(`/api/prefs/${b.dataset.pdel}`, { method: 'DELETE' }); drawPrefs(); }; });
+  };
+  drawPrefs().catch(() => {});
+  $('#prefAdd').onclick = async () => { const t = $('#prefNew').value.trim(); if (!t) return; await api('/api/prefs', { method: 'POST', body: { text: t } }); $('#prefNew').value = ''; drawPrefs(); };
+  $('#pwSave').onclick = async () => {
+    $('#pwMsg').textContent = '';
+    try { await api('/api/account/password', { method: 'POST', body: { current: $('#pwCur').value, next: $('#pwNew').value } }); $('#pwCur').value = ''; $('#pwNew').value = ''; $('#pwMsg').textContent = 'Password changed ✓'; }
+    catch (e) { $('#pwMsg').textContent = e.message; }
+  };
+  if (ME.role !== 'admin') return;
+  const drawUsers = async () => {
+    const list = await api('/api/users');
+    $('#userList').innerHTML = list.map(u => `<div style="display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)">
+      <div style="flex:1"><b>${esc(u.username)}</b> <span class="pill ${u.role === 'admin' ? 'done' : ''}">${esc(u.role)}</span>${u.username === ME.user ? ' <span class="muted">(you)</span>' : ''}</div>
+      <button class="btn ghost small" data-ureset="${esc(u.username)}">Reset password</button>
+      ${u.username === ME.user ? '' : `<button class="btn ghost small" data-udel="${esc(u.username)}">Remove</button>`}</div>`).join('');
+    document.querySelectorAll('[data-ureset]').forEach(b => { b.onclick = async () => {
+      const pw = prompt(`New password for ${b.dataset.ureset} (min 10 characters):`); if (!pw) return;
+      try { await api(`/api/users/${encodeURIComponent(b.dataset.ureset)}/password`, { method: 'POST', body: { password: pw } }); alert('Password reset ✓'); } catch (e) { alert(e.message); }
+    }; });
+    document.querySelectorAll('[data-udel]').forEach(b => { b.onclick = async () => {
+      if (!confirm(`Remove user ${b.dataset.udel}? Their projects stay on the server.`)) return;
+      try { await api(`/api/users/${encodeURIComponent(b.dataset.udel)}`, { method: 'DELETE' }); drawUsers(); } catch (e) { alert(e.message); }
+    }; });
+  };
+  drawUsers().catch(() => {});
+  $('#nuAdd').onclick = async () => {
+    $('#nuMsg').textContent = '';
+    try { await api('/api/users', { method: 'POST', body: { username: $('#nuName').value, password: $('#nuPw').value, role: $('#nuAdmin').checked ? 'admin' : 'user' } });
+      $('#nuName').value = ''; $('#nuPw').value = ''; $('#nuAdmin').checked = false; $('#nuMsg').textContent = 'User added ✓ — they add their own Claude token in Settings'; drawUsers(); }
+    catch (e) { $('#nuMsg').textContent = e.message; }
+  };
+}
+
+// ---------- usage
+async function usageView() {
+  $('#crumb').textContent = '/ Usage';
+  const view = $('#view');
+  view.innerHTML = `<div class="row"><div><h1>Usage</h1><div class="muted">${ME.role === 'admin' ? 'All users' : 'Your edits'} · plan usage is what the edit would cost on the API; on a Claude plan it counts toward that account's limits.</div></div>
+    <div style="display:flex;gap:8px">${[7, 30, 90].map(d => `<button class="btn ghost small" data-days="${d}">${d} days</button>`).join('')}</div></div><div id="usage"><div class="spinner"></div></div>`;
+  const draw = async (days) => {
+    const u = await api(`/api/usage?days=${days}`);
+    const max = Math.max(1, ...u.byDay.map(d => d.total));
+    const t = u.totals;
+    $('#usage').innerHTML = `<div class="stats">
+        <div class="stat"><span class="kv">Edits (${days} d)</span><b>${t.edits}</b></div>
+        <div class="stat"><span class="kv">Succeeded</span><b style="color:var(--ok)">${t.done}</b></div>
+        <div class="stat"><span class="kv">Failed</span><b style="color:${t.failed ? 'var(--bad)' : 'inherit'}">${t.failed}</b></div>
+        <div class="stat"><span class="kv">Plan usage ≈</span><b>$${t.cost.toFixed(2)}</b></div>
+        <div class="stat"><span class="kv">Ratings</span><b>👍 ${t.ratings.up} · 👎 ${t.ratings.down}</b></div></div>
+      <div class="panel"><h2>Per day</h2><table style="margin-top:8px"><tr><th>Date</th><th style="width:40%"></th><th>Edits</th><th>Done</th><th>Failed</th><th>Avg time</th><th>Plan usage</th></tr>
+        ${u.byDay.slice().reverse().map(d => `<tr><td>${d.date}</td><td><div class="bar" style="width:${(d.total / max * 100).toFixed(0)}%"></div></td><td>${d.total}</td><td>${d.done}</td><td>${d.failed}</td>
+          <td>${d.done ? Math.round(d.secs / Math.max(1, d.done + d.failed)) + ' s' : '—'}</td><td>$${d.cost.toFixed(2)}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No edits in this period.</td></tr>'}</table></div>
+      <div class="panel"><h2>Per Claude account</h2><table style="margin-top:8px"><tr><th>Account</th><th>Edits</th><th>Plan usage</th></tr>
+        ${u.byToken.map(k => `<tr><td>${esc(k.label)}</td><td>${k.edits}</td><td>$${k.cost.toFixed(2)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">—</td></tr>'}</table></div>
+      ${u.byUser.length ? `<div class="panel"><h2>Per user</h2><table style="margin-top:8px"><tr><th>User</th><th>Edits</th><th>Plan usage</th></tr>
+        ${u.byUser.map(k => `<tr><td>${esc(k.user)}</td><td>${k.edits}</td><td>$${k.cost.toFixed(2)}</td></tr>`).join('')}</table></div>` : ''}`;
+  };
+  view.querySelectorAll('[data-days]').forEach(b => { b.onclick = () => draw(Number(b.dataset.days)); });
+  await draw(30);
+}
+
 // ---------- boot
-api('/api/me').then(r => (r.user ? start() : showLogin())).catch(showLogin);
+api('/api/me').then(r => { if (r.user) { ME = r; start(); } else showLogin(); }).catch(showLogin);

@@ -28,6 +28,9 @@ const cfg = {
   claudeBin: env('CLAUDE_BIN', '/home/github-runner/.nvm/versions/node/v22.23.5/bin/claude'),
   claudeModel: env('CLAUDE_MODEL', ''),
   jobTimeoutMs: Number(env('JOB_TIMEOUT_MS', 20 * 60 * 1000)),
+  appId: env('WA_APP_ID', '1663986604579432'),
+  whatsappUser: env('WHATSAPP_USER', 'akshay'), // console user who owns WhatsApp jobs
+  gimpPort: Number(env('GIMP_MCP_PORT', 9877)),
 };
 
 const cache = new Map();
@@ -40,4 +43,23 @@ function ssmGet(name, { fresh = false } = {}) {
   return out;
 }
 
-module.exports = { cfg, ssmGet };
+function ssmPut(name, value, description) {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const tmp = path.join(os.tmpdir(), `editbot-ssm-${process.pid}-${Date.now()}`);
+  fs.writeFileSync(tmp, value, { mode: 0o600 });
+  try {
+    execFileSync('aws', ['--profile', cfg.awsProfile, 'ssm', 'put-parameter', '--region', cfg.awsRegion, '--name', name,
+      '--type', 'SecureString', '--overwrite', ...(description ? ['--description', description] : []), '--value', `file://${tmp}`],
+    { timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } finally { fs.rmSync(tmp, { force: true }); }
+  cache.set(name, value);
+}
+
+// Shared Redis connection for small key/value state (not BullMQ).
+let redisClient = null;
+function redis() {
+  if (!redisClient) { const IORedis = require('ioredis'); redisClient = new IORedis({ ...cfg.redis, maxRetriesPerRequest: 2 }); }
+  return redisClient;
+}
+
+module.exports = { cfg, ssmGet, ssmPut, redis };
